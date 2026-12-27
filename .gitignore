@@ -1,0 +1,12 @@
+node_modules
+dist
+dist-ssr
+.env
+.env.*
+*.xlsx
+*.xls
+*.local
+.DS_Store
+*.log
+.firebase
+firebase-debug.log

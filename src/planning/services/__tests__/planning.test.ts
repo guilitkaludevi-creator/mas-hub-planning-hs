@@ -1,0 +1,451 @@
+import { describe, expect, it } from 'vitest';
+import { fetchDirectWorkbookUrl, getGraphScopes, parseSharePointUrl } from '../sharepointClient';
+import {
+  detectMonthFromSheetName,
+  generateSampleWorkbook,
+  parseShiftCell,
+  parseWorkbookArrayBuffer,
+} from '../excelParser';
+import {
+  applySixWeekEquity,
+  computeSixWeekEquityStats,
+  getCycleWeekNumber,
+} from '../equityEngine';
+import { buildAdminStatsCsv, computeAdminStats } from '../adminStats';
+import { generateDemoPlanning } from '../../data/demoPlanning';
+import { toDateKey } from '../../utils/dateUtils';
+import type { PlanningDataset } from '../../types/planning';
+import type { OvertimeRequest } from '../../../types/overtime';
+
+const REAL_SP_URL =
+  'https://fsjdparis.sharepoint.com/:x:/r/sites/planningmas-tidf-EquipeEncadrement/_layouts/15/doc2.aspx?action=edit&sourcedoc=%7Bfaf9204e-0363-4774-94c0-3c2b695f8e13%7D&wdExp=TEAMS-TREATMENT&web=1';
+
+describe('parseSharePointUrl', () => {
+  it('extrait correctement hostname, sitePath, sourcedoc GUID et shareId', () => {
+    const res = parseSharePointUrl(REAL_SP_URL);
+    expect(res.isValid).toBe(true);
+    expect(res.hostname).toBe('fsjdparis.sharepoint.com');
+    expect(res.sitePath).toBe('/sites/planningmas-tidf-EquipeEncadrement');
+    expect(res.sourcedocGuid).toBe('faf9204e-0363-4774-94c0-3c2b695f8e13');
+    expect(res.isExcelLink).toBe(true);
+    expect(res.shareId.startsWith('u!')).toBe(true);
+  });
+
+  it('rejette une URL non-SharePoint ou invalide', () => {
+    expect(parseSharePointUrl('pas-une-url').isValid).toBe(false);
+    expect(parseSharePointUrl('https://example.com/file.xlsx').isValid).toBe(false);
+  });
+});
+
+describe('getGraphScopes & fetchDirectWorkbookUrl', () => {
+  it('utilise les scopes minimaux par défaut et ajoute Sites.Read.All si demandé', () => {
+    expect(getGraphScopes({ clientId: 'abc', tenantId: 'organizations' })).toEqual([
+      'User.Read',
+      'Files.Read.All',
+    ]);
+    expect(
+      getGraphScopes({ clientId: 'abc', tenantId: 'organizations', includeSitesScope: true })
+    ).toEqual(['User.Read', 'Files.Read.All', 'Sites.Read.All']);
+  });
+
+  it('exige https:// pour les URLs directes Power Automate', async () => {
+    await expect(fetchDirectWorkbookUrl('http://example.com/file.xlsx')).rejects.toThrow(/https:\/\//);
+    await expect(fetchDirectWorkbookUrl('pas-une-url')).rejects.toThrow(/invalide/);
+  });
+});
+
+describe('detectMonthFromSheetName (onglets réels PLANNING AS JOUR 2027.xlsx)', () => {
+  it('reconnaît JAN..DEC et ignore TAB, Legende, NOTICE et PRESENCE MENSUEL', () => {
+    expect(detectMonthFromSheetName('JAN')).toEqual({ month: 1, year: null });
+    expect(detectMonthFromSheetName('FEV')).toEqual({ month: 2, year: null });
+    expect(detectMonthFromSheetName('OCT')).toEqual({ month: 10, year: null });
+    expect(detectMonthFromSheetName('Nov')).toEqual({ month: 11, year: null });
+    expect(detectMonthFromSheetName('DEC')).toEqual({ month: 12, year: null });
+    expect(detectMonthFromSheetName('TAB')).toEqual({ month: null, year: null });
+    expect(detectMonthFromSheetName('Legende')).toEqual({ month: null, year: null });
+    expect(detectMonthFromSheetName('NOTICE')).toEqual({ month: null, year: null });
+    expect(detectMonthFromSheetName('PRESENCE MENSUEL')).toEqual({ month: null, year: null });
+  });
+});
+
+describe('Règles métier : titulaires grisés & vacataires actifs', () => {
+  it('titulaire malade / congé / formation conserve son horaire affiché EN GRIS', () => {
+    const am = parseShiftCell('M1 AM', '2027-01-04', 'U1', undefined, 'A');
+    expect(am?.isGreyedOut).toBe(true);
+    expect(am?.category).toBe('absence');
+    expect(am?.startTime).toBe('07:00');
+    expect(am?.endTime).toBe('16:00');
+    expect(am?.netHours).toBe(0);
+    expect(am?.netVieGroup).toBeNull();
+
+    const cp = parseShiftCell('M2 CP', '2027-01-04', 'U2', undefined, 'B');
+    expect(cp?.isGreyedOut).toBe(true);
+    expect(cp?.category).toBe('leave');
+    expect(cp?.startTime).toBe('08:00');
+    expect(cp?.endTime).toBe('20:00');
+
+    const form = parseShiftCell('M3 F', '2027-01-04', 'U3', undefined, 'A');
+    expect(form?.isGreyedOut).toBe(true);
+    expect(form?.category).toBe('training');
+    expect(form?.startTime).toBe('09:30');
+    expect(form?.endTime).toBe('21:30');
+  });
+
+  it('vacataire inscrit sur Excel est TOUJOURS actif (category: work, isGreyedOut: false)', () => {
+    const v1 = parseShiftCell('U1 M1 AM', '2027-01-05', 'VAC', undefined, null, { isReplacementRow: true });
+    expect(v1?.unit).toBe('U1');
+    expect(v1?.category).toBe('work');
+    expect(v1?.isGreyedOut).toBe(false);
+    expect(v1?.startTime).toBe('07:00');
+    expect(v1?.endTime).toBe('16:00');
+    expect(v1?.replacementReason).toBe('Arrêt maladie');
+
+    const v2 = parseShiftCell('U3 M1 RCF', '2027-01-06', 'VAC', undefined, null, { isReplacementRow: true });
+    expect(v2?.unit).toBe('U3');
+    expect(v2?.category).toBe('work');
+    expect(v2?.isGreyedOut).toBe(false);
+    expect(v2?.replacementReason).toBe('Récupération jour férié');
+
+    const v3 = parseShiftCell('U2 M1 CP', '2027-01-07', 'VAC', undefined, null, { isReplacementRow: true });
+    expect(v3?.unit).toBe('U2');
+    expect(v3?.category).toBe('work');
+    expect(v3?.isGreyedOut).toBe(false);
+    expect(v3?.replacementReason).toBe('Congés payés');
+  });
+});
+
+describe('Moteur d’équité A/B sur cycle de 6 semaines & pauses M2a/M2b', () => {
+  it('alterne A et B à 50% / 50% sur 6 semaines et différencie M2a (13h-14h) et M2b (13h30-14h30)', () => {
+    expect(getCycleWeekNumber('2026-12-28')).toBe(1);
+    expect(getCycleWeekNumber('2027-01-04')).toBe(2);
+    expect(getCycleWeekNumber('2027-02-01')).toBe(6);
+    expect(getCycleWeekNumber('2027-02-08')).toBe(1);
+
+    const startDates = ['2026-12-28', '2027-01-04', '2027-01-11', '2027-01-18', '2027-01-25', '2027-02-01'];
+    const entries: PlanningDataset['professionals'][0]['entries'] = {};
+    for (const dk of startDates) {
+      entries[dk] = parseShiftCell('M2', dk, 'U1', undefined, 'A')!;
+    }
+
+    const rawDs: PlanningDataset = {
+      sourceId: 'eq-test',
+      year: 2027,
+      title: 'Test Équité',
+      updatedAt: new Date().toISOString(),
+      origin: 'demo',
+      availableMonths: [1],
+      sheetNames: ['JAN'],
+      professionals: [
+        {
+          id: 'p1',
+          fullName: 'Pro Test',
+          firstName: 'Pro',
+          lastName: 'Test',
+          role: 'AS',
+          defaultUnit: 'U1',
+          defaultPhase: 'A',
+          entries,
+        },
+      ],
+    };
+
+    const out = applySixWeekEquity(rawDs, undefined, true);
+    const pro = out.professionals[0];
+
+    // Semaine 1 -> M2a (13:00-14:00)
+    expect(pro.entries['2026-12-28'].netVieGroup).toBe('A');
+    expect(pro.entries['2026-12-28'].shiftCode).toBe('M2a');
+    expect(pro.entries['2026-12-28'].pauseStart).toBe('13:00');
+    expect(pro.entries['2026-12-28'].pauseEnd).toBe('14:00');
+
+    // Semaine 2 -> M2b (13:30-14:30)
+    expect(pro.entries['2027-01-04'].netVieGroup).toBe('B');
+    expect(pro.entries['2027-01-04'].shiftCode).toBe('M2b');
+    expect(pro.entries['2027-01-04'].pauseStart).toBe('13:30');
+    expect(pro.entries['2027-01-04'].pauseEnd).toBe('14:30');
+
+    // Bilan sur le cycle de 6 semaines : exactement 50% A / 50% B
+    const stats = computeSixWeekEquityStats(pro, '2027-01-04');
+    expect(stats.countA).toBe(3);
+    expect(stats.countB).toBe(3);
+    expect(stats.percentA).toBe(50);
+    expect(stats.percentB).toBe(50);
+  });
+});
+
+describe('Cycle complet génération Excel -> re-parsing (format réel 2027 + Vacataires)', () => {
+  it('re-parse U1, U2, U3, Pause A/B, DISTRIB MEDOCS et Vacataires', async () => {
+    const demo = generateDemoPlanning(2027);
+    const blob = generateSampleWorkbook(demo);
+    const buffer = await blob.arrayBuffer();
+
+    const reparsed = parseWorkbookArrayBuffer(buffer, {
+      sourceId: 'roundtrip-2027',
+      title: 'Test Roundtrip 2027',
+      origin: 'excel',
+      year: 2027,
+    });
+
+    expect(reparsed.professionals.length).toBe(demo.professionals.length);
+    expect(reparsed.availableMonths).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+
+    const firstU1 = reparsed.professionals.find((p) => p.defaultUnit === 'U1');
+    expect(firstU1).toBeDefined();
+    expect(firstU1?.distribMedocs).toBe(true);
+
+    const vacs = reparsed.professionals.filter((p) => p.isVacataire);
+    expect(vacs.length).toBeGreaterThanOrEqual(2);
+
+    const sampleDate = toDateKey(new Date(2027, 0, 4, 12, 0, 0, 0));
+    const entry = firstU1?.entries[sampleDate];
+    expect(entry).toBeDefined();
+    expect(entry?.unit).toBe('U1');
+  });
+});
+
+describe('computeAdminStats & buildAdminStatsCsv', () => {
+  it('compte AM, F, CP, ABS, RCF des titulaires et les vacataires distincts sans mélange', () => {
+    const ds: PlanningDataset = {
+      sourceId: 'stats-test',
+      year: 2027,
+      title: 'Test Stats',
+      updatedAt: new Date().toISOString(),
+      origin: 'demo',
+      availableMonths: [1, 2],
+      sheetNames: ['JAN', 'FEV'],
+      professionals: [
+        {
+          id: 't1',
+          fullName: 'Titulaire Un',
+          firstName: 'Titulaire',
+          lastName: 'Un',
+          role: 'AS',
+          defaultUnit: 'U1',
+          entries: {
+            '2027-01-04': parseShiftCell('M1 AM', '2027-01-04', 'U1', undefined, 'A')!,
+            '2027-01-05': parseShiftCell('M1 AM', '2027-01-05', 'U1', undefined, 'A')!,
+            '2027-01-06': parseShiftCell('M2 F', '2027-01-06', 'U1', undefined, 'A')!,
+            '2027-01-07': parseShiftCell('M1 CP', '2027-01-07', 'U1', undefined, 'A')!,
+            '2027-01-08': parseShiftCell('M1', '2027-01-08', 'U1', undefined, 'A')!,
+            '2027-02-01': parseShiftCell('M3 ABS', '2027-02-01', 'U1', undefined, 'A')!,
+            '2027-02-02': parseShiftCell('M1 RCF', '2027-02-02', 'U1', undefined, 'A')!,
+          },
+        },
+        {
+          id: 'v1',
+          fullName: 'Vacataire Un',
+          firstName: 'Vacataire',
+          lastName: 'Un',
+          role: 'Vacataire / Remplacement',
+          defaultUnit: 'VAC',
+          isVacataire: true,
+          entries: {
+            '2027-01-04': parseShiftCell('U1 M1 AM', '2027-01-04', 'VAC', undefined, null, { isReplacementRow: true })!,
+            '2027-01-05': parseShiftCell('U2 M2 CP', '2027-01-05', 'VAC', undefined, null, { isReplacementRow: true })!,
+          },
+        },
+        {
+          id: 'v2',
+          fullName: 'Vacataire Deux',
+          firstName: 'Vacataire',
+          lastName: 'Deux',
+          role: 'Vacataire / Remplacement',
+          defaultUnit: 'VAC',
+          isVacataire: true,
+          entries: {
+            '2027-02-01': parseShiftCell('U1 M3 AM', '2027-02-01', 'VAC', undefined, null, { isReplacementRow: true })!,
+          },
+        },
+      ],
+    };
+
+    const fullYear = computeAdminStats(ds, { month: 'ALL', unit: 'ALL' });
+    // Les motifs AM/CP des vacataires ne polluent PAS les compteurs titulaires !
+    expect(fullYear.titularTotals.am).toBe(2);
+    expect(fullYear.titularTotals.formation).toBe(1);
+    expect(fullYear.titularTotals.cp).toBe(1);
+    expect(fullYear.titularTotals.abs).toBe(1);
+    expect(fullYear.titularTotals.rcf).toBe(1);
+    expect(fullYear.titularTotals.workedDays).toBe(1);
+    expect(fullYear.titularTotals.distinctAmPros).toBe(1);
+
+    // Vacataires distincts sollicités & vacations
+    expect(fullYear.vacatairesSolicitedCount).toBe(2);
+    expect(fullYear.vacationsTotal).toBe(3);
+    expect(fullYear.vacationsByUnit.U1).toBe(2);
+    expect(fullYear.vacationsByUnit.U2).toBe(1);
+    expect(fullYear.vacationsByReason.AM).toBe(2);
+    expect(fullYear.vacationsByReason.CP).toBe(1);
+
+    // Filtre mois = Janvier & unité = U1
+    const janU1 = computeAdminStats(ds, { month: 1, unit: 'U1' });
+    expect(janU1.titularTotals.am).toBe(2);
+    expect(janU1.titularTotals.abs).toBe(0);
+    expect(janU1.vacatairesSolicitedCount).toBe(1);
+    expect(janU1.vacationsTotal).toBe(1);
+
+    // CSV export
+    const csv = buildAdminStatsCsv(fullYear, 2027, 'Année 2027');
+    expect(csv.startsWith('\uFEFF')).toBe(true);
+    expect(csv).toContain('Vacataires distincts sollicites;2');
+    expect(csv).toContain('Vacations realisees (jours);3');
+  });
+
+  it('agrège les heures sup ChronoGlace par pro (Octime archivé inclus, rejetés/no_show exclus)', () => {
+    const baseReq = (over: Partial<OvertimeRequest>): OvertimeRequest => ({
+      id: 'r0',
+      refCode: 'HS-0',
+      nom: 'Un',
+      prenom: 'Titulaire',
+      employeeKey: 'titulaire-un',
+      corpsMetier: 'AS',
+      origin: 'admin_offer',
+      offerId: 'o1',
+      service: 'Unité 1',
+      motif: 'Remplacement',
+      plannedDate: '2027-01-10',
+      plannedStartTime: '08:00',
+      plannedEndTime: '16:00',
+      plannedCrossesMidnight: false,
+      plannedDurationMinutes: 480,
+      plannedDurationHours: 8,
+      monthKey: '2027-01',
+      status: 'pre_approved',
+      preValidation: { status: 'approved', decidedAt: null, adminEmail: 'admin@test', comment: '' },
+      employeeRevalidation: {
+        confirmed: false,
+        confirmedAt: null,
+        actualDate: '2027-01-10',
+        actualStartTime: '08:00',
+        actualEndTime: '16:00',
+        actualCrossesMidnight: false,
+        actualDurationMinutes: 0,
+        actualDurationHours: 0,
+        comment: '',
+      },
+      adminRevalidation: {
+        confirmed: false,
+        confirmedAt: null,
+        adminEmail: null,
+        finalDurationMinutes: 0,
+        finalDurationHours: 0,
+        comment: '',
+      },
+      createdAt: null,
+      updatedAt: null,
+      ...over,
+    });
+
+    const ds: PlanningDataset = {
+      sourceId: 'hs-stats-test',
+      year: 2027,
+      title: 'Test HS',
+      updatedAt: new Date().toISOString(),
+      origin: 'demo',
+      availableMonths: [1, 2],
+      sheetNames: ['JAN', 'FEV'],
+      professionals: [
+        {
+          id: 't1',
+          fullName: 'Titulaire Un',
+          firstName: 'Titulaire',
+          lastName: 'Un',
+          role: 'AS',
+          defaultUnit: 'U1',
+          entries: {},
+        },
+      ],
+    };
+
+    const requests: OvertimeRequest[] = [
+      // 1. Validée Octime + archivée -> DOIT compter (finalDurationHours = 7.5)
+      baseReq({
+        id: 'r1',
+        status: 'validated_for_octime',
+        archive: { archived: true, archivedAt: null, archivedByEmail: 'admin@test' },
+        adminRevalidation: {
+          confirmed: true,
+          confirmedAt: null,
+          adminEmail: 'admin@test',
+          finalDurationMinutes: 450,
+          finalDurationHours: 7.5,
+          comment: '',
+        },
+      }),
+      // 2. Confirmée par le pro (en attente admin) -> actualDurationHours = 4.25
+      baseReq({
+        id: 'r2',
+        monthKey: '2027-02',
+        plannedDate: '2027-02-05',
+        status: 'employee_confirmed',
+        employeeRevalidation: {
+          confirmed: true,
+          confirmedAt: null,
+          actualDate: '2027-02-05',
+          actualStartTime: '08:00',
+          actualEndTime: '12:15',
+          actualCrossesMidnight: false,
+          actualDurationMinutes: 255,
+          actualDurationHours: 4.25,
+          comment: '',
+        },
+      }),
+      // 3. Rejetée -> EXCLUE
+      baseReq({ id: 'r3', status: 'rejected', plannedDurationHours: 10 }),
+      // 4. No show -> EXCLUE
+      baseReq({ id: 'r4', status: 'no_show', plannedDurationHours: 10 }),
+      // 5. Pro hors planning AS (IDE, 2026) -> plannedDurationHours = 6
+      baseReq({
+        id: 'r5',
+        nom: 'Externe',
+        prenom: 'Ide',
+        employeeKey: 'ide-externe',
+        corpsMetier: 'IDE',
+        service: 'Unité 2',
+        monthKey: '2026-12',
+        plannedDate: '2026-12-20',
+        plannedDurationMinutes: 360,
+        plannedDurationHours: 6,
+      }),
+    ];
+
+    // Année 2027 uniquement
+    const stats2027 = computeAdminStats(ds, { month: 'ALL', unit: 'ALL', hsYear: 2027 }, requests);
+    expect(stats2027.overtimeTotals.distinctPros).toBe(1);
+    expect(stats2027.overtimeTotals.totalSlots).toBe(2);
+    expect(stats2027.overtimeTotals.totalHours).toBe(11.75);
+    expect(stats2027.overtimeTotals.validatedHours).toBe(7.5);
+    expect(stats2027.overtimeTotals.validatedSlots).toBe(1);
+    expect(stats2027.overtimeTotals.pendingHours).toBe(4.25);
+    expect(stats2027.overtimeTotals.pendingSlots).toBe(1);
+    expect(stats2027.overtimeRows[0].matchedProId).toBe('t1');
+    expect(stats2027.titularRows[0].hsHours).toBe(11.75);
+    expect(stats2027.titularRows[0].hsSlots).toBe(2);
+    expect(stats2027.titularTotals.distinctHsPros).toBe(1);
+    expect(stats2027.monthlyBreakdown[0].overtimeHours).toBe(7.5);
+    expect(stats2027.monthlyBreakdown[1].overtimeHours).toBe(4.25);
+
+    // Filtre mois = Janvier & toutes années
+    const janAll = computeAdminStats(ds, { month: 1, unit: 'ALL', hsYear: 'ALL' }, requests);
+    expect(janAll.overtimeTotals.totalHours).toBe(7.5);
+
+    // Toutes années + toutes unités -> inclut l'IDE hors planning
+    const allYears = computeAdminStats(ds, { month: 'ALL', unit: 'ALL', hsYear: 'ALL' }, requests);
+    expect(allYears.overtimeTotals.distinctPros).toBe(2);
+    expect(allYears.overtimeTotals.totalHours).toBe(17.75);
+    const ideRow = allYears.overtimeRows.find((r) => r.employeeKey === 'ide-externe');
+    expect(ideRow?.matchedProId).toBeNull();
+    expect(ideRow?.totalHours).toBe(6);
+
+    // Filtre unité U2
+    const u2Only = computeAdminStats(ds, { month: 'ALL', unit: 'U2', hsYear: 'ALL' }, requests);
+    expect(u2Only.overtimeTotals.distinctPros).toBe(1);
+    expect(u2Only.overtimeTotals.totalHours).toBe(6);
+
+    // CSV export contient les sections HS
+    const csv = buildAdminStatsCsv(allYears, 2027, 'Année 2027');
+    expect(csv).toContain('HEURES SUP PAR PRO');
+    expect(csv).toContain('Heures sup totales;17.75');
+    expect(csv).toContain('Heures sup validees Octime;7.5');
+  });
+});

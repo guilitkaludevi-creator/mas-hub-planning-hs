@@ -1,0 +1,31 @@
+{
+  "name": "MAS Hub — Planning & Heures Sup",
+  "short_name": "MAS Hub",
+  "description": "Application unifiée : Planning MAS en temps réel (SharePoint + Cloud Live) et Gestion des Heures Supplémentaires (ChronoGlace).",
+  "lang": "fr",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#dcecf9",
+  "theme_color": "#0b63ce",
+  "categories": [
+    "productivity",
+    "medical",
+    "utilities"
+  ],
+  "icons": [
+    {
+      "src": "./icon-192.svg",
+      "sizes": "192x192",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "./icon-512.svg",
+      "sizes": "512x512",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
