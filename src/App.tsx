@@ -31,8 +31,10 @@ import {
   deleteCloudPlanning,
   onFirebaseAdminChanged,
   publishDatasetToCloud,
+  saveAdminSyncConfig,
   signInFirebaseAdmin,
   signOutFirebaseAdmin,
+  subscribeAdminSyncConfig,
   subscribeToCloudCatalog,
   subscribeToCloudPlanning,
   type CloudSyncStatus
@@ -44,6 +46,7 @@ import {
   fetchSharePointWorkbook,
   getActiveMsalAccount,
   handleMsalRedirect,
+  resolveEffectiveDirectSyncUrl,
   signInMicrosoft365,
   signOutMicrosoft365
 } from './planning/services/sharepointClient';
@@ -61,6 +64,7 @@ import {
   loadLiveSyncEnabled,
   loadMappingConfig,
   loadPinnedProByDispositif,
+  loadPowerAutomateGatewayUrl,
   loadShiftRules,
   loadSources,
   saveActivePlanningKey,
@@ -72,6 +76,7 @@ import {
   saveLiveSyncEnabled,
   saveMappingConfig,
   savePinnedProForDispositif,
+  savePowerAutomateGatewayUrl,
   saveShiftRules,
   saveSources
 } from './planning/services/storage';
@@ -218,6 +223,11 @@ export function App() {
   const [equityEnabled, setEquityEnabled] = useState<boolean>(() => loadEquityEnabled());
   const [planningCloudStatus, setPlanningCloudStatus] = useState<CloudSyncStatus>('connecting');
   const [planningCloudAdminEmail, setPlanningCloudAdminEmail] = useState<string | null>(null);
+  const [powerAutomateGatewayUrl, setPowerAutomateGatewayUrl] = useState<string>(() =>
+    loadPowerAutomateGatewayUrl()
+  );
+  const adminSyncSavingRef = useRef(false);
+  const lastAllBgSyncRef = useRef<number>(0);
   const [dismissedRolloverYear, setDismissedRolloverYear] = useState<number | null>(() =>
     loadDismissedRolloverYear()
   );
@@ -392,6 +402,50 @@ export function App() {
     });
   }, []);
 
+  // Synchro temps réel admin_config/sync (passerelle Power Automate + sources SharePoint entre PC/mobile/2 apps)
+  useEffect(() => {
+    if (!planningCloudAdminEmail) return;
+    return subscribeAdminSyncConfig((cfg) => {
+      if (adminSyncSavingRef.current || !cfg) return;
+      if (cfg.gatewayUrl) {
+        setPowerAutomateGatewayUrl(cfg.gatewayUrl);
+        savePowerAutomateGatewayUrl(cfg.gatewayUrl);
+      }
+      if (Array.isArray(cfg.sources) && cfg.sources.length > 0) {
+        setPlanningSources((prev) => {
+          const mergedMap = new Map<string, SharePointSource>();
+          for (const s of prev) mergedMap.set(`${s.dispositif}__${s.year}`, s);
+          for (const rs of cfg.sources) mergedMap.set(`${rs.dispositif}__${rs.year}`, rs);
+          const merged = Array.from(mergedMap.values()).sort(
+            (a, b) => a.dispositif.localeCompare(b.dispositif) || a.year - b.year
+          );
+          saveSources(merged);
+          return merged;
+        });
+      }
+    });
+  }, [planningCloudAdminEmail]);
+
+  const persistAdminSyncConfig = useCallback(
+    (nextGateway: string, nextSources: SharePointSource[]) => {
+      if (!planningCloudAdminEmail) return;
+      adminSyncSavingRef.current = true;
+      void saveAdminSyncConfig(
+        { gatewayUrl: nextGateway, sources: nextSources },
+        planningCloudAdminEmail
+      )
+        .catch(() => {
+          // non bloquant
+        })
+        .finally(() => {
+          window.setTimeout(() => {
+            adminSyncSavingRef.current = false;
+          }, 800);
+        });
+    },
+    [planningCloudAdminEmail]
+  );
+
   // Catalogue global de tous les dispositifs/années publiés
   useEffect(() => {
     return subscribeToCloudCatalog((items) => {
@@ -519,10 +573,11 @@ export function App() {
         return parsed;
       };
 
-      if (source.directSyncUrl?.trim()) {
+      const effectiveDirectUrl = resolveEffectiveDirectSyncUrl(source, powerAutomateGatewayUrl);
+      if (effectiveDirectUrl) {
         if (!silent) setPlanningSyncing(true);
         try {
-          const { buffer, fileName } = await fetchDirectWorkbookUrl(source.directSyncUrl);
+          const { buffer, fileName } = await fetchDirectWorkbookUrl(effectiveDirectUrl);
           const parsed = await applyBuffer(buffer, fileName);
           if (!silent) {
             pushToast(
@@ -567,6 +622,7 @@ export function App() {
       selectedDispositif,
       selectedPlanningYear,
       azureConfig,
+      powerAutomateGatewayUrl,
       shiftRules,
       mappingConfig,
       equityEnabled,
@@ -577,7 +633,9 @@ export function App() {
 
   const handleSyncAllPlanningSources = useCallback(async () => {
     const targets = planningSources.filter(
-      (s) => Boolean(s.directSyncUrl?.trim()) || Boolean(msalAccountName && azureConfig.clientId.trim())
+      (s) =>
+        Boolean(resolveEffectiveDirectSyncUrl(s, powerAutomateGatewayUrl)) ||
+        Boolean(msalAccountName && azureConfig.clientId.trim())
     );
     if (targets.length === 0) {
       pushToast('Aucune source prête', 'Ajoutez une URL directe Power Automate ou connectez Microsoft 365.', 'info');
@@ -603,7 +661,7 @@ export function App() {
     } finally {
       setPlanningSyncing(false);
     }
-  }, [planningSources, msalAccountName, azureConfig.clientId, handleSyncPlanningSource, pushToast]);
+  }, [planningSources, powerAutomateGatewayUrl, msalAccountName, azureConfig.clientId, handleSyncPlanningSource, pushToast]);
 
   // Retour redirection MSAL + session existante
   useEffect(() => {
@@ -637,15 +695,28 @@ export function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [azureConfig.clientId, azureConfig.tenantId]);
 
-  // Live Auto-Sync SharePoint / Power Automate (60 s + retour onglet)
+  // Live Auto-Sync SharePoint / Power Automate (60 s + retour onglet + autres sources toutes les 5 min côté Admin)
   useEffect(() => {
     if (!liveSyncEnabled || !activePlanningSource) return;
-    const canSilent = Boolean(activePlanningSource.directSyncUrl?.trim()) || Boolean(msalAccountName && azureConfig.clientId.trim());
+    const activeEffectiveUrl = resolveEffectiveDirectSyncUrl(activePlanningSource, powerAutomateGatewayUrl);
+    const canSilent = Boolean(activeEffectiveUrl) || Boolean(msalAccountName && azureConfig.clientId.trim());
     if (!canSilent) return;
     const run = (cooldown: number) => {
-      if (Date.now() - lastAutoSyncRef.current < cooldown) return;
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
-      void handleSyncPlanningSource(activePlanningSource, { silent: true });
+      if (Date.now() - lastAutoSyncRef.current >= cooldown) {
+        void handleSyncPlanningSource(activePlanningSource, { silent: true });
+      }
+      if (planningCloudAdminEmail && Date.now() - lastAllBgSyncRef.current >= 300_000) {
+        lastAllBgSyncRef.current = Date.now();
+        const others = planningSources.filter(
+          (s) =>
+            s.id !== activePlanningSource.id &&
+            Boolean(resolveEffectiveDirectSyncUrl(s, powerAutomateGatewayUrl))
+        );
+        for (const other of others) {
+          void handleSyncPlanningSource(other, { silent: true });
+        }
+      }
     };
     run(5_000);
     const id = window.setInterval(() => run(55_000), 60_000);
@@ -657,7 +728,7 @@ export function App() {
       window.clearInterval(id);
       document.removeEventListener('visibilitychange', onVis);
     };
-  }, [liveSyncEnabled, activePlanningSource, msalAccountName, azureConfig.clientId, handleSyncPlanningSource]);
+  }, [liveSyncEnabled, activePlanningSource, powerAutomateGatewayUrl, planningSources, planningCloudAdminEmail, msalAccountName, azureConfig.clientId, handleSyncPlanningSource]);
 
   // Flux temps réel des dossiers d'heures sup
   useEffect(() => {
@@ -1063,7 +1134,14 @@ export function App() {
               pinnedProId={pinnedProId}
               selectedDate={planningSelectedDate}
               isSyncing={planningSyncing}
-              liveSyncActive={liveSyncEnabled && Boolean(activePlanningSource?.directSyncUrl || msalAccountName)}
+              liveSyncActive={
+                liveSyncEnabled &&
+                Boolean(
+                  (activePlanningSource &&
+                    resolveEffectiveDirectSyncUrl(activePlanningSource, powerAutomateGatewayUrl)) ||
+                    msalAccountName
+                )
+              }
               isAdmin={hasAnyAdmin}
               overtimeOffers={offers}
               overtimeRequests={requests}
@@ -1299,6 +1377,20 @@ export function App() {
                     equityEnabled={equityEnabled}
                     cloudStatus={planningCloudStatus}
                     cloudAdminEmail={planningCloudAdminEmail}
+                    powerAutomateGatewayUrl={powerAutomateGatewayUrl}
+                    onSavePowerAutomateGatewayUrl={(url) => {
+                      const trimmed = url.trim();
+                      setPowerAutomateGatewayUrl(trimmed);
+                      savePowerAutomateGatewayUrl(trimmed);
+                      persistAdminSyncConfig(trimmed, planningSources);
+                      pushToast(
+                        trimmed ? 'Passerelle enregistrée' : 'Passerelle retirée',
+                        trimmed
+                          ? 'Auto-connexion Power Automate & Firestore activée.'
+                          : 'Passerelle désactivée.',
+                        trimmed ? 'success' : 'info'
+                      );
+                    }}
                     onToggleLiveSync={(en) => {
                       setLiveSyncEnabled(en);
                       saveLiveSyncEnabled(en);
@@ -1363,18 +1455,33 @@ export function App() {
                       );
                       setPlanningSources(next);
                       saveSources(next);
+                      persistAdminSyncConfig(powerAutomateGatewayUrl, next);
                       setActivePlanningSourceId(created.id);
                       saveActiveSourceId(created.id);
                       handleSelectPlanningSlot(created.dispositif, created.year);
-                      pushToast('Source ajoutée', `${created.label} (${created.year})`, 'success');
+                      if (resolveEffectiveDirectSyncUrl(created, powerAutomateGatewayUrl)) {
+                        pushToast('Connexion auto…', `${created.label} · synchro Power Automate & Firestore.`, 'info');
+                        void handleSyncPlanningSource(created, { activateSlot: true });
+                      } else {
+                        pushToast('Source ajoutée', `${created.label} (${created.year})`, 'success');
+                      }
                     }}
                     onUpdateSource={(sourceId, patch) => {
-                      const next = planningSources.map((s) =>
-                        s.id === sourceId ? { ...s, ...patch } : s
-                      );
+                      let updatedItem: SharePointSource | null = null;
+                      const next = planningSources.map((s) => {
+                        if (s.id !== sourceId) return s;
+                        updatedItem = { ...s, ...patch };
+                        return updatedItem;
+                      });
                       setPlanningSources(next);
                       saveSources(next);
-                      pushToast('Source mise à jour', 'Lien SharePoint sauvegardé.', 'success');
+                      persistAdminSyncConfig(powerAutomateGatewayUrl, next);
+                      if (updatedItem && resolveEffectiveDirectSyncUrl(updatedItem, powerAutomateGatewayUrl)) {
+                        pushToast('Synchro auto…', 'Lecture Power Automate & publication Firestore.', 'info');
+                        void handleSyncPlanningSource(updatedItem, { activateSlot: true });
+                      } else {
+                        pushToast('Source mise à jour', 'Lien SharePoint sauvegardé.', 'success');
+                      }
                     }}
                     onSelectSource={(id) => {
                       const src = planningSources.find((s) => s.id === id);
@@ -1392,6 +1499,7 @@ export function App() {
                       if (next.length === 0) return;
                       setPlanningSources(next);
                       saveSources(next);
+                      persistAdminSyncConfig(powerAutomateGatewayUrl, next);
                     }}
                     onUpdateSourceDirectUrl={(sourceId, directSyncUrl) => {
                       const next = planningSources.map((s) =>
