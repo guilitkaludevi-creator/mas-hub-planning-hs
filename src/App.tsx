@@ -18,7 +18,9 @@ import { SharePointSheet } from './planning/components/SharePointSheet';
 import {
   DEFAULT_SHIFT_RULES,
   DEFAULT_SOURCES,
+  DISPOSITIFS,
   buildPlanningKey,
+  getCurrentYearPair,
   getDispositifOption,
   inferDispositifFromText,
 } from './planning/data/defaultConfig';
@@ -54,6 +56,7 @@ import {
   loadAzureConfig,
   loadCachedDataset,
   loadCachedDatasetForKey,
+  loadDismissedRolloverYear,
   loadEquityEnabled,
   loadLiveSyncEnabled,
   loadMappingConfig,
@@ -64,6 +67,7 @@ import {
   saveActiveSourceId,
   saveAzureConfig,
   saveCachedDatasetForKey,
+  saveDismissedRolloverYear,
   saveEquityEnabled,
   saveLiveSyncEnabled,
   saveMappingConfig,
@@ -214,6 +218,25 @@ export function App() {
   const [equityEnabled, setEquityEnabled] = useState<boolean>(() => loadEquityEnabled());
   const [planningCloudStatus, setPlanningCloudStatus] = useState<CloudSyncStatus>('connecting');
   const [planningCloudAdminEmail, setPlanningCloudAdminEmail] = useState<string | null>(null);
+  const [dismissedRolloverYear, setDismissedRolloverYear] = useState<number | null>(() =>
+    loadDismissedRolloverYear()
+  );
+  const [currentYear, nextYear] = useMemo(() => getCurrentYearPair(), []);
+  const hasAnyCurrentYearPlanning = useMemo(
+    () =>
+      planningSources.some((s) => s.year === currentYear) ||
+      planningCloudCatalog.some((c) => c.year === currentYear),
+    [planningSources, planningCloudCatalog, currentYear]
+  );
+  const missingNextYearCount = useMemo(
+    () =>
+      DISPOSITIFS.filter(
+        (d) =>
+          !planningSources.some((s) => s.dispositif === d.id && s.year === nextYear) &&
+          !planningCloudCatalog.some((c) => c.dispositif === d.id && c.year === nextYear)
+      ).length,
+    [planningSources, planningCloudCatalog, nextYear]
+  );
   const [planningSyncing, setPlanningSyncing] = useState(false);
   const lastAutoSyncRef = useRef<number>(0);
 
@@ -994,6 +1017,40 @@ export function App() {
           <div key={activeView} className="view-stage">
 
           {activeView === 'planning' && (
+            <>
+            {hasAnyAdmin && hasAnyCurrentYearPlanning && missingNextYearCount > 0 && dismissedRolloverYear !== nextYear && (
+              <div className="planning-scope" style={{ marginBottom: 12 }}>
+                <div className="rollover-banner" role="status">
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
+                    <div style={{ fontSize: 12.5, fontWeight: 700, color: 'var(--ink-primary)' }}>
+                      Année {currentYear} en cours : pensez à lier vos SharePoint <strong>{nextYear}</strong> ({missingNextYearCount} dispositif{missingNextYearCount > 1 ? 's' : ''} restant{missingNextYearCount > 1 ? 's' : ''}).
+                    </div>
+                    <div style={{ display: 'flex', gap: 6 }}>
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-primary pressable"
+                        onClick={() => {
+                          setSettingsSubTab('sharepoint');
+                          setActiveView('settings');
+                        }}
+                      >
+                        Ajouter {nextYear}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-glass pressable"
+                        onClick={() => {
+                          saveDismissedRolloverYear(nextYear);
+                          setDismissedRolloverYear(nextYear);
+                        }}
+                      >
+                        Plus tard
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            )}
             <PlanningWorkspace
               dataset={planningDataset}
               activeSource={activePlanningSource}
@@ -1042,6 +1099,7 @@ export function App() {
                 setActiveView('admin_offers');
               }}
             />
+            </>
           )}
 
           {activeView === 'admin_stats' && hasAnyAdmin && (
@@ -1249,6 +1307,11 @@ export function App() {
                       setEquityEnabled(en);
                       saveEquityEnabled(en);
                       setPlanningDataset((prev) => applySixWeekEquity(prev, shiftRules, en));
+                    }}
+                    dismissedRolloverYear={dismissedRolloverYear}
+                    onDismissRolloverYear={(yr) => {
+                      saveDismissedRolloverYear(yr);
+                      setDismissedRolloverYear(yr);
                     }}
                     onCloudSignIn={async () => {
                       try {
