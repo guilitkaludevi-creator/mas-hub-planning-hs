@@ -6,17 +6,23 @@ import {
   CalendarDays,
   CalendarRange,
   CheckCircle2,
+  Layers,
+  Plus,
   PlusCircle,
   RefreshCw,
 } from 'lucide-react';
 import type { OvertimeOffer, OvertimeRequest } from '../../types/overtime';
+import { getDispositifOption } from '../data/defaultConfig';
 import type {
+  CloudPlanningSummary,
+  DispositifId,
   NetVieGroup,
   PlanningDataset,
   Professional,
   SharePointSource,
   UnitId,
 } from '../types/planning';
+import { PlanningSwitcher } from './PlanningSwitcher';
 import { ProSearchBar, type ViewScope } from './ProSearchBar';
 import { DayView } from './DayView';
 import { WeekView } from './WeekView';
@@ -35,6 +41,11 @@ export interface OfferDraftPrefill {
 interface PlanningWorkspaceProps {
   dataset: PlanningDataset;
   activeSource: SharePointSource | undefined;
+  sources: SharePointSource[];
+  selectedDispositif: DispositifId;
+  selectedYear: number;
+  cloudCatalog: CloudPlanningSummary[];
+  cachedKeys: string[];
   selectedProId: string | null;
   pinnedProId: string | null;
   selectedDate: string;
@@ -43,6 +54,8 @@ interface PlanningWorkspaceProps {
   isAdmin: boolean;
   overtimeOffers: OvertimeOffer[];
   overtimeRequests: OvertimeRequest[];
+  onSelectSlot: (dispositif: DispositifId, year: number) => void;
+  onOpenSharePoint: () => void;
   onSelectPro: (proId: string) => void;
   onTogglePinPro: (proId: string) => void;
   onChangeDate: (dateKey: string) => void;
@@ -56,6 +69,11 @@ type PlanningSubTab = 'day' | 'week' | 'month';
 export function PlanningWorkspace({
   dataset,
   activeSource,
+  sources,
+  selectedDispositif,
+  selectedYear,
+  cloudCatalog,
+  cachedKeys,
   selectedProId,
   pinnedProId,
   selectedDate,
@@ -64,6 +82,8 @@ export function PlanningWorkspace({
   isAdmin,
   overtimeOffers,
   overtimeRequests,
+  onSelectSlot,
+  onOpenSharePoint,
   onSelectPro,
   onTogglePinPro,
   onChangeDate,
@@ -119,18 +139,21 @@ export function PlanningWorkspace({
       : null;
 
   const isLive = dataset.origin === 'cloud' || (dataset.origin === 'sharepoint' && liveSyncActive);
-  const statusText =
-    dataset.origin === 'cloud'
-      ? syncedTime
-        ? `Cloud Live · MAJ ${syncedTime} · ${dataset.professionals.length} pros`
-        : `Cloud Live · ${dataset.year}`
-      : dataset.origin === 'sharepoint' && liveSyncActive
-      ? syncedTime
-        ? `Live · MAJ ${syncedTime}`
-        : `Live · ${dataset.year}`
-      : dataset.origin === 'excel'
-      ? `Excel · ${dataset.year}`
-      : `Démo ${dataset.year}`;
+  const isPlanningEmpty = dataset.professionals.length === 0;
+  const dispLabel = getDispositifOption(selectedDispositif).shortLabel;
+  const statusText = isPlanningEmpty
+    ? `${dispLabel} ${selectedYear} · Non chargé`
+    : dataset.origin === 'cloud'
+    ? syncedTime
+      ? `Cloud Live · ${dispLabel} ${selectedYear} · MAJ ${syncedTime} · ${dataset.professionals.length} pros`
+      : `Cloud Live · ${dispLabel} ${selectedYear}`
+    : dataset.origin === 'sharepoint' && liveSyncActive
+    ? syncedTime
+      ? `Live · ${dispLabel} ${selectedYear} · MAJ ${syncedTime}`
+      : `Live · ${dispLabel} ${selectedYear}`
+    : dataset.origin === 'excel'
+    ? `Excel · ${dispLabel} ${selectedYear}`
+    : `Démo ${selectedYear}`;
 
   const openDayDetail = (dateKey: string) => {
     onChangeDate(dateKey);
@@ -140,10 +163,10 @@ export function PlanningWorkspace({
 
   return (
     <div className="planning-scope">
-      {/* Barre statut synchro live & sous-navigation Jour / Semaine / Mois */}
+      {/* Barre statut synchro live */}
       <div className="planning-sync-bar glass-panel">
         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-          {isLive ? (
+          {isLive && !isPlanningEmpty ? (
             <span className="live-dot" aria-hidden="true" />
           ) : (
             <span className={`source-dot ${dataset.origin}`} aria-hidden="true" />
@@ -162,48 +185,62 @@ export function PlanningWorkspace({
         </button>
       </div>
 
-      <div className="planning-subnav glass-panel" role="tablist" aria-label="Vue du planning">
-        {(
-          [
-            { id: 'day', label: 'Jour', icon: Calendar },
-            { id: 'week', label: 'Semaine', icon: CalendarRange },
-            { id: 'month', label: 'Mois', icon: CalendarDays },
-          ] as const
-        ).map((item) => {
-          const Icon = item.icon;
-          const active = subTab === item.id;
-          return (
-            <button
-              key={item.id}
-              type="button"
-              role="tab"
-              aria-selected={active}
-              className={`planning-subnav-btn pressable ${active ? 'active' : ''}`}
-              onClick={() => setSubTab(item.id)}
-            >
-              <Icon size={15} />
-              <span>{item.label}</span>
-            </button>
-          );
-        })}
-      </div>
-
-      <ProSearchBar
-        professionals={dataset.professionals}
-        selectedProId={selectedProId}
-        pinnedProId={pinnedProId}
-        viewScope={viewScope}
-        unitFilter={unitFilter}
-        netVieFilter={netVieFilter}
-        onSelectPro={(id) => {
-          onSelectPro(id);
-          setViewScope('pro');
-        }}
-        onTogglePinPro={onTogglePinPro}
-        onChangeScope={setViewScope}
-        onChangeUnitFilter={setUnitFilter}
-        onChangeNetVieFilter={setNetVieFilter}
+      {/* Sélecteur Multi-Dispositif & Multi-Année */}
+      <PlanningSwitcher
+        selectedDispositif={selectedDispositif}
+        selectedYear={selectedYear}
+        sources={sources}
+        cloudCatalog={cloudCatalog}
+        cachedKeys={cachedKeys}
+        onChangeSelection={onSelectSlot}
       />
+
+      {!isPlanningEmpty && (
+        <>
+          <div className="planning-subnav glass-panel" role="tablist" aria-label="Vue du planning">
+            {(
+              [
+                { id: 'day', label: 'Jour', icon: Calendar },
+                { id: 'week', label: 'Semaine', icon: CalendarRange },
+                { id: 'month', label: 'Mois', icon: CalendarDays },
+              ] as const
+            ).map((item) => {
+              const Icon = item.icon;
+              const active = subTab === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  className={`planning-subnav-btn pressable ${active ? 'active' : ''}`}
+                  onClick={() => setSubTab(item.id)}
+                >
+                  <Icon size={15} />
+                  <span>{item.label}</span>
+                </button>
+              );
+            })}
+          </div>
+
+          <ProSearchBar
+            professionals={dataset.professionals}
+            selectedProId={selectedProId}
+            pinnedProId={pinnedProId}
+            viewScope={viewScope}
+            unitFilter={unitFilter}
+            netVieFilter={netVieFilter}
+            onSelectPro={(id) => {
+              onSelectPro(id);
+              setViewScope('pro');
+            }}
+            onTogglePinPro={onTogglePinPro}
+            onChangeScope={setViewScope}
+            onChangeUnitFilter={setUnitFilter}
+            onChangeNetVieFilter={setNetVieFilter}
+          />
+        </>
+      )}
 
       {/* Passerelle 1a : Créneaux d'heures sup ouverts ce jour-là */}
       {openOffersOnDay.length > 0 && (
@@ -226,7 +263,7 @@ export function PlanningWorkspace({
       )}
 
       {/* Passerelle 1b : Heure supplémentaire enregistrée pour ce pro ce jour-là */}
-      {viewScope === 'pro' && proHsOnDay.length > 0 && (
+      {!isPlanningEmpty && viewScope === 'pro' && proHsOnDay.length > 0 && (
         <div className="planning-bridge-hs">
           <div style={{ display: 'flex', alignItems: 'center', gap: 9, fontSize: 13, fontWeight: 700 }}>
             <CheckCircle2 size={17} style={{ flexShrink: 0 }} />
@@ -238,7 +275,7 @@ export function PlanningWorkspace({
       )}
 
       {/* Passerelle 2 (Admin) : Proposer ce poste absent en HS en 1 clic */}
-      {canDraftFromAbsence && selectedEntry && selectedPro && (
+      {!isPlanningEmpty && canDraftFromAbsence && selectedEntry && selectedPro && (
         <div className="planning-bridge-card" style={{ borderColor: 'rgba(245, 158, 11, 0.45)' }}>
           <div style={{ fontSize: 12.5, fontWeight: 700, color: 'var(--ink-primary)' }}>
             Absence détectée ({selectedEntry.motifLabel || selectedEntry.shiftCode}) · {selectedEntry.unit} ({selectedEntry.startTime}–{selectedEntry.endTime})
@@ -249,7 +286,14 @@ export function PlanningWorkspace({
             onClick={() =>
               onDraftOfferFromAbsence({
                 date: selectedDate,
-                service: selectedEntry.unit === 'U1' ? 'Unité 1' : selectedEntry.unit === 'U2' ? 'Unité 2' : selectedEntry.unit === 'U3' ? 'Unité 3' : 'MAS',
+                service:
+                  selectedEntry.unit === 'U1'
+                    ? 'Unité 1'
+                    : selectedEntry.unit === 'U2'
+                    ? 'Unité 2'
+                    : selectedEntry.unit === 'U3'
+                    ? 'Unité 3'
+                    : getDispositifOption(selectedDispositif).label,
                 startTime: selectedEntry.startTime!,
                 endTime: selectedEntry.endTime!,
                 title: `Remplacement ${selectedEntry.baseShiftCode || selectedEntry.shiftCode} · ${selectedEntry.unit}`,
@@ -263,46 +307,70 @@ export function PlanningWorkspace({
         </div>
       )}
 
-      {subTab === 'day' && (
-        <DayView
-          professionals={dataset.professionals}
-          selectedPro={selectedPro}
-          selectedDate={selectedDate}
-          viewScope={viewScope}
-          unitFilter={unitFilter}
-          netVieFilter={netVieFilter}
-          onChangeDate={onChangeDate}
-          onSelectPro={(id) => {
-            onSelectPro(id);
-            setViewScope('pro');
-          }}
-        />
-      )}
+      {isPlanningEmpty ? (
+        <section className="glass-card slot-empty-card">
+          <Layers size={28} style={{ color: 'var(--accent)' }} aria-hidden="true" />
+          <div style={{ fontSize: 16, fontWeight: 800 }}>
+            {getDispositifOption(selectedDispositif).label} · {selectedYear} non encore chargé
+          </div>
+          <div style={{ fontSize: 13, color: 'var(--ink-secondary)', maxWidth: 420 }}>
+            Liez le SharePoint correspondant (ou importez son fichier Excel `.xlsx`) dans Paramètres → SharePoint pour afficher ses professionnels et le diffuser sur tous les téléphones.
+          </div>
+          {isAdmin && (
+            <button
+              type="button"
+              className="btn btn-primary pressable"
+              onClick={onOpenSharePoint}
+            >
+              <Plus size={15} />
+              Configurer ce planning
+            </button>
+          )}
+        </section>
+      ) : (
+        <>
+          {subTab === 'day' && (
+            <DayView
+              professionals={dataset.professionals}
+              selectedPro={selectedPro}
+              selectedDate={selectedDate}
+              viewScope={viewScope}
+              unitFilter={unitFilter}
+              netVieFilter={netVieFilter}
+              onChangeDate={onChangeDate}
+              onSelectPro={(id) => {
+                onSelectPro(id);
+                setViewScope('pro');
+              }}
+            />
+          )}
 
-      {subTab === 'week' && (
-        <WeekView
-          professionals={dataset.professionals}
-          selectedPro={selectedPro}
-          selectedDate={selectedDate}
-          viewScope={viewScope}
-          unitFilter={unitFilter}
-          netVieFilter={netVieFilter}
-          onChangeDate={onChangeDate}
-          onOpenDay={openDayDetail}
-          onSelectPro={(id) => {
-            onSelectPro(id);
-            setViewScope('pro');
-          }}
-        />
-      )}
+          {subTab === 'week' && (
+            <WeekView
+              professionals={dataset.professionals}
+              selectedPro={selectedPro}
+              selectedDate={selectedDate}
+              viewScope={viewScope}
+              unitFilter={unitFilter}
+              netVieFilter={netVieFilter}
+              onChangeDate={onChangeDate}
+              onOpenDay={openDayDetail}
+              onSelectPro={(id) => {
+                onSelectPro(id);
+                setViewScope('pro');
+              }}
+            />
+          )}
 
-      {subTab === 'month' && (
-        <MonthView
-          selectedPro={selectedPro}
-          selectedDate={selectedDate}
-          onChangeDate={onChangeDate}
-          onOpenDay={openDayDetail}
-        />
+          {subTab === 'month' && (
+            <MonthView
+              selectedPro={selectedPro}
+              selectedDate={selectedDate}
+              onChangeDate={onChangeDate}
+              onOpenDay={openDayDetail}
+            />
+          )}
+        </>
       )}
     </div>
   );

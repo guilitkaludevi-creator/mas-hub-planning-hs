@@ -12,17 +12,26 @@ import { AdminPasswordDialog } from './components/AdminPasswordDialog';
 import { AdminSettingsPanel } from './components/AdminSettingsPanel';
 import { AdminWorkspace } from './components/AdminWorkspace';
 import { PlanningWorkspace, type OfferDraftPrefill } from './planning/components/PlanningWorkspace';
+import { PlanningSwitcher } from './planning/components/PlanningSwitcher';
 import { AdminStatsView } from './planning/components/AdminStatsView';
 import { SharePointSheet } from './planning/components/SharePointSheet';
-import { DEFAULT_SHIFT_RULES } from './planning/data/defaultConfig';
+import {
+  DEFAULT_SHIFT_RULES,
+  DEFAULT_SOURCES,
+  buildPlanningKey,
+  getDispositifOption,
+  inferDispositifFromText,
+} from './planning/data/defaultConfig';
 import { generateDemoPlanning } from './planning/data/demoPlanning';
 import { applySixWeekEquity } from './planning/services/equityEngine';
 import { generateSampleWorkbook, parseWorkbookArrayBuffer } from './planning/services/excelParser';
 import {
+  deleteCloudPlanning,
   onFirebaseAdminChanged,
   publishDatasetToCloud,
   signInFirebaseAdmin,
   signOutFirebaseAdmin,
+  subscribeToCloudCatalog,
   subscribeToCloudPlanning,
   type CloudSyncStatus
 } from './planning/services/firebaseClient';
@@ -38,33 +47,40 @@ import {
 } from './planning/services/sharepointClient';
 import {
   clearCachedDataset,
+  clearCachedDatasetForKey,
+  listCachedPlanningKeys,
+  loadActivePlanningKey,
   loadActiveSourceId,
   loadAzureConfig,
   loadCachedDataset,
+  loadCachedDatasetForKey,
   loadEquityEnabled,
   loadLiveSyncEnabled,
   loadMappingConfig,
-  loadPinnedProId,
+  loadPinnedProByDispositif,
   loadShiftRules,
   loadSources,
+  saveActivePlanningKey,
   saveActiveSourceId,
   saveAzureConfig,
-  saveCachedDataset,
+  saveCachedDatasetForKey,
   saveEquityEnabled,
   saveLiveSyncEnabled,
   saveMappingConfig,
-  savePinnedProId,
+  savePinnedProForDispositif,
   saveShiftRules,
   saveSources
 } from './planning/services/storage';
 import type {
   AzureAuthConfig,
+  CloudPlanningSummary,
+  DispositifId,
   ParserMappingConfig,
   PlanningDataset,
   SharePointSource,
   ShiftRule
 } from './planning/types/planning';
-import { getTodayKey } from './planning/utils/dateUtils';
+import { getTodayKey, normalizeText } from './planning/utils/dateUtils';
 import { EmployeeOffersPanel } from './components/EmployeeOffersPanel';
 import { EmployeeTrackerPanel } from './components/EmployeeTrackerPanel';
 import { EngagementBubble } from './components/EngagementBubble';
@@ -134,16 +150,62 @@ interface ToastBanner {
   tone: 'info' | 'success' | 'error';
 }
 
+function makeEmptyPlanningDataset(dispositif: DispositifId, year: number): PlanningDataset {
+  const opt = getDispositifOption(dispositif);
+  return {
+    sourceId: `empty-${buildPlanningKey(dispositif, year)}`,
+    year,
+    dispositif,
+    planningKey: buildPlanningKey(dispositif, year),
+    title: `${opt.label} ${year}`,
+    updatedAt: new Date().toISOString(),
+    origin: 'cloud',
+    professionals: [],
+    availableMonths: [],
+    sheetNames: [],
+  };
+}
+
+function shiftDateToYear(dateKey: string, targetYear: number): string {
+  const m = Number(dateKey.slice(5, 7));
+  const d = Number(dateKey.slice(8, 10));
+  if (!Number.isFinite(m) || !Number.isFinite(d) || m < 1 || m > 12) {
+    return `${targetYear}-01-01`;
+  }
+  const maxDay = new Date(targetYear, m, 0).getDate();
+  return `${targetYear}-${String(m).padStart(2, '0')}-${String(Math.min(d, maxDay)).padStart(2, '0')}`;
+}
+
 export function App() {
   const [user, setUser] = useState<User | null>(null);
   const [activeView, setActiveView] = useState<WorkspaceView>('planning');
   const [settingsSubTab, setSettingsSubTab] = useState<'sharepoint' | 'hs'>('sharepoint');
   const [offerDraftPrefill, setOfferDraftPrefill] = useState<OfferDraftPrefill | null>(null);
 
-  // État Planning MAS (SharePoint + Cloud Live planning-mas-sjd)
+  // État Planning MAS (Multi-SharePoint par Dispositif & Année + Cloud Live planning-mas-sjd)
   const [planningSelectedDate, setPlanningSelectedDate] = useState<string>(() => getTodayKey());
   const [planningSources, setPlanningSources] = useState<SharePointSource[]>(() => loadSources());
   const [activePlanningSourceId, setActivePlanningSourceId] = useState<string>(() => loadActiveSourceId());
+
+  const initialPlanningSlot = useMemo(() => {
+    const key = loadActivePlanningKey();
+    const savedSources = loadSources();
+    const savedSrc =
+      savedSources.find((s) => buildPlanningKey(s.dispositif, s.year) === key) ??
+      savedSources[0] ??
+      DEFAULT_SOURCES[0];
+    return {
+      dispositif: savedSrc.dispositif || 'AS_JOUR',
+      year: savedSrc.year || 2027,
+    };
+  }, []);
+
+  const [selectedDispositif, setSelectedDispositif] = useState<DispositifId>(initialPlanningSlot.dispositif);
+  const [selectedPlanningYear, setSelectedPlanningYear] = useState<number>(initialPlanningSlot.year);
+  const [planningCloudCatalog, setPlanningCloudCatalog] = useState<CloudPlanningSummary[]>([]);
+  const [cachedPlanningKeys, setCachedPlanningKeys] = useState<string[]>(() => listCachedPlanningKeys());
+  const preferredPlanningProNameRef = useRef<string | null>(null);
+
   const [azureConfig, setAzureConfig] = useState<AzureAuthConfig>(() => loadAzureConfig());
   const [msalAccountName, setMsalAccountName] = useState<string | null>(null);
   const [shiftRules, setShiftRules] = useState<ShiftRule[]>(() => loadShiftRules());
@@ -156,17 +218,44 @@ export function App() {
   const lastAutoSyncRef = useRef<number>(0);
 
   const [planningDataset, setPlanningDataset] = useState<PlanningDataset>(() => {
-    const cached = loadCachedDataset();
+    const key = buildPlanningKey(initialPlanningSlot.dispositif, initialPlanningSlot.year);
+    const cached = loadCachedDatasetForKey(key);
     if (cached) return cached;
-    return generateDemoPlanning(2027, loadShiftRules());
+    if (initialPlanningSlot.dispositif === 'AS_JOUR' && initialPlanningSlot.year === 2027) {
+      const legacy = loadCachedDataset();
+      if (legacy) return legacy;
+      return generateDemoPlanning(2027, loadShiftRules());
+    }
+    return makeEmptyPlanningDataset(initialPlanningSlot.dispositif, initialPlanningSlot.year);
   });
-  const [pinnedProId, setPinnedProId] = useState<string | null>(() => loadPinnedProId());
+
+  const [pinnedByDispositif, setPinnedByDispositif] = useState<Record<string, string | null>>(() =>
+    loadPinnedProByDispositif()
+  );
+  const pinnedProId = pinnedByDispositif[selectedDispositif] ?? null;
+
   const [selectedProId, setSelectedProId] = useState<string | null>(() => {
-    const pinned = loadPinnedProId();
+    const map = loadPinnedProByDispositif();
+    const pinned = map[initialPlanningSlot.dispositif] ?? null;
     if (pinned) return pinned;
-    const cached = loadCachedDataset();
+    const key = buildPlanningKey(initialPlanningSlot.dispositif, initialPlanningSlot.year);
+    const cached =
+      loadCachedDatasetForKey(key) ??
+      (initialPlanningSlot.dispositif === 'AS_JOUR' ? loadCachedDataset() : null);
     return cached?.professionals[0]?.id ?? null;
   });
+
+  const selectedPlanningKey = useMemo(
+    () => buildPlanningKey(selectedDispositif, selectedPlanningYear),
+    [selectedDispositif, selectedPlanningYear]
+  );
+
+  const resolvedPlanningCloudKey = useMemo(() => {
+    const match = planningCloudCatalog.find(
+      (c) => c.dispositif === selectedDispositif && c.year === selectedPlanningYear
+    );
+    return match ? match.planningKey : selectedPlanningKey;
+  }, [planningCloudCatalog, selectedDispositif, selectedPlanningYear, selectedPlanningKey]);
 
   const [requests, setRequests] = useState<OvertimeRequest[]>([]);
   const [offers, setOffers] = useState<OvertimeOffer[]>([]);
@@ -250,11 +339,21 @@ export function App() {
     return unsubscribe;
   }, [pushToast]);
 
-  // Garder un pro planning valide sélectionné
+  // Garder un pro planning valide sélectionné (avec ré-appariement par nom lors d'un changement d'année)
   useEffect(() => {
     if (planningDataset.professionals.length === 0) {
       setSelectedProId(null);
       return;
+    }
+    if (preferredPlanningProNameRef.current) {
+      const norm = normalizeText(preferredPlanningProNameRef.current);
+      const matched = planningDataset.professionals.find((p) => normalizeText(p.fullName) === norm);
+      if (matched) {
+        preferredPlanningProNameRef.current = null;
+        setSelectedProId(matched.id);
+        return;
+      }
+      preferredPlanningProNameRef.current = null;
     }
     const exists = planningDataset.professionals.some((p) => p.id === selectedProId);
     if (!exists) {
@@ -270,21 +369,79 @@ export function App() {
     });
   }, []);
 
-  // Écoute temps réel Planning MAS depuis Firestore (planning-mas-sjd)
+  // Catalogue global de tous les dispositifs/années publiés
   useEffect(() => {
+    return subscribeToCloudCatalog((items) => {
+      setPlanningCloudCatalog(items);
+    });
+  }, []);
+
+  // Écoute temps réel Planning MAS depuis Firestore (planning-mas-sjd) pour le slot actif
+  useEffect(() => {
+    const slotKey = selectedPlanningKey;
     return subscribeToCloudPlanning(
+      resolvedPlanningCloudKey,
       (cloudDataset) => {
-        const withEquity = applySixWeekEquity(cloudDataset, shiftRules, equityEnabled);
+        const normalized: PlanningDataset = {
+          ...cloudDataset,
+          dispositif: selectedDispositif,
+          planningKey: slotKey,
+        };
+        const withEquity = applySixWeekEquity(normalized, shiftRules, equityEnabled);
         setPlanningDataset(withEquity);
-        saveCachedDataset(withEquity);
+        saveCachedDatasetForKey(slotKey, withEquity);
+        setCachedPlanningKeys(listCachedPlanningKeys());
       },
-      (status) => setPlanningCloudStatus(status)
+      (status) => {
+        setPlanningCloudStatus(status);
+        if (status === 'empty') {
+          const cached = loadCachedDatasetForKey(slotKey);
+          if (cached) {
+            setPlanningDataset(cached);
+          } else if (selectedDispositif === 'AS_JOUR' && selectedPlanningYear === 2027) {
+            setPlanningDataset(generateDemoPlanning(2027, shiftRules));
+          } else {
+            setPlanningDataset(makeEmptyPlanningDataset(selectedDispositif, selectedPlanningYear));
+          }
+        }
+      }
     );
-  }, [shiftRules, equityEnabled]);
+  }, [resolvedPlanningCloudKey, selectedPlanningKey, selectedDispositif, selectedPlanningYear, shiftRules, equityEnabled]);
 
   const activePlanningSource = useMemo(
-    () => planningSources.find((s) => s.id === activePlanningSourceId) ?? planningSources[0],
-    [planningSources, activePlanningSourceId]
+    () =>
+      planningSources.find(
+        (s) => s.dispositif === selectedDispositif && s.year === selectedPlanningYear
+      ) ??
+      planningSources.find((s) => s.id === activePlanningSourceId) ??
+      planningSources[0],
+    [planningSources, selectedDispositif, selectedPlanningYear, activePlanningSourceId]
+  );
+
+  const handleSelectPlanningSlot = useCallback(
+    (dispositif: DispositifId, year: number) => {
+      if (dispositif === selectedDispositif && selectedProId) {
+        const cur = planningDataset.professionals.find((p) => p.id === selectedProId);
+        preferredPlanningProNameRef.current = cur ? cur.fullName : null;
+      } else {
+        preferredPlanningProNameRef.current = null;
+      }
+      if (year !== selectedPlanningYear) {
+        setPlanningSelectedDate((prev) => shiftDateToYear(prev, year));
+      }
+      setSelectedDispositif(dispositif);
+      setSelectedPlanningYear(year);
+      const nextKey = buildPlanningKey(dispositif, year);
+      saveActivePlanningKey(nextKey);
+      const matchSrc = planningSources.find((s) => s.dispositif === dispositif && s.year === year);
+      if (matchSrc) {
+        setActivePlanningSourceId(matchSrc.id);
+        saveActiveSourceId(matchSrc.id);
+      }
+      const cached = loadCachedDatasetForKey(nextKey);
+      setPlanningDataset(cached ?? makeEmptyPlanningDataset(dispositif, year));
+    },
+    [selectedDispositif, selectedPlanningYear, selectedProId, planningDataset.professionals, planningSources]
   );
 
   const selectedPlanningPro = useMemo(
@@ -293,43 +450,61 @@ export function App() {
   );
 
   const handleSyncPlanningSource = useCallback(
-    async (source: SharePointSource, options?: { silent?: boolean }) => {
+    async (source: SharePointSource, options?: { silent?: boolean; activateSlot?: boolean }) => {
       const silent = Boolean(options?.silent);
+      const targetKey = buildPlanningKey(source.dispositif, source.year);
+      const shouldDisplay =
+        Boolean(options?.activateSlot) ||
+        (source.dispositif === selectedDispositif && source.year === selectedPlanningYear);
+
+      const applyBuffer = async (buffer: ArrayBuffer, fileName: string) => {
+        const parsed = parseWorkbookArrayBuffer(buffer, {
+          sourceId: source.id,
+          title: `${source.label} (${fileName})`,
+          origin: 'sharepoint',
+          year: source.year,
+          dispositif: source.dispositif,
+          planningKey: targetKey,
+          rules: shiftRules,
+          mapping: mappingConfig,
+          equityEnabled
+        });
+        saveCachedDatasetForKey(targetKey, parsed);
+        setCachedPlanningKeys(listCachedPlanningKeys());
+        if (shouldDisplay) {
+          setPlanningDataset(parsed);
+          setSelectedDispositif(source.dispositif);
+          setSelectedPlanningYear(source.year);
+          saveActivePlanningKey(targetKey);
+        }
+        const syncedAt = new Date().toISOString();
+        lastAutoSyncRef.current = Date.now();
+        setPlanningSources((prev) => {
+          const updated = prev.map((s) => (s.id === source.id ? { ...s, lastSyncedAt: syncedAt } : s));
+          saveSources(updated);
+          return updated;
+        });
+        setActivePlanningSourceId(source.id);
+        saveActiveSourceId(source.id);
+        if (planningCloudAdminEmail) {
+          try {
+            await publishDatasetToCloud(parsed, planningCloudAdminEmail);
+          } catch {
+            // non bloquant
+          }
+        }
+        return parsed;
+      };
+
       if (source.directSyncUrl?.trim()) {
         if (!silent) setPlanningSyncing(true);
         try {
           const { buffer, fileName } = await fetchDirectWorkbookUrl(source.directSyncUrl);
-          const parsed = parseWorkbookArrayBuffer(buffer, {
-            sourceId: source.id,
-            title: `${source.label} (${fileName})`,
-            origin: 'sharepoint',
-            year: source.year,
-            rules: shiftRules,
-            mapping: mappingConfig,
-            equityEnabled
-          });
-          setPlanningDataset(parsed);
-          saveCachedDataset(parsed);
-          const syncedAt = new Date().toISOString();
-          lastAutoSyncRef.current = Date.now();
-          setPlanningSources((prev) => {
-            const updated = prev.map((s) => (s.id === source.id ? { ...s, lastSyncedAt: syncedAt } : s));
-            saveSources(updated);
-            return updated;
-          });
-          setActivePlanningSourceId(source.id);
-          saveActiveSourceId(source.id);
-          if (planningCloudAdminEmail) {
-            try {
-              await publishDatasetToCloud(parsed, planningCloudAdminEmail);
-            } catch {
-              // non bloquant
-            }
-          }
+          const parsed = await applyBuffer(buffer, fileName);
           if (!silent) {
             pushToast(
               'Planning synchronisé',
-              `${parsed.professionals.length} pros (${parsed.availableMonths.length} mois).`,
+              `${source.label} : ${parsed.professionals.length} pros (${parsed.availableMonths.length} mois).`,
               'success'
             );
           }
@@ -353,27 +528,9 @@ export function App() {
         const token = await acquireGraphAccessToken(azureConfig, { syncSourceIdOnReturn: source.id });
         if (token === 'redirect') return;
         const { buffer, fileName } = await fetchSharePointWorkbook(source.url, token);
-        const parsed = parseWorkbookArrayBuffer(buffer, {
-          sourceId: source.id,
-          title: `${source.label} (${fileName})`,
-          origin: 'sharepoint',
-          year: source.year,
-          rules: shiftRules,
-          mapping: mappingConfig,
-          equityEnabled
-        });
-        setPlanningDataset(parsed);
-        saveCachedDataset(parsed);
-        lastAutoSyncRef.current = Date.now();
-        if (planningCloudAdminEmail) {
-          try {
-            await publishDatasetToCloud(parsed, planningCloudAdminEmail);
-          } catch {
-            // non bloquant
-          }
-        }
+        const parsed = await applyBuffer(buffer, fileName);
         if (!silent) {
-          pushToast('Planning synchronisé', `${parsed.professionals.length} pros chargés.`, 'success');
+          pushToast('Planning synchronisé', `${source.label} : ${parsed.professionals.length} pros chargés.`, 'success');
         }
       } catch (err) {
         if (!silent) {
@@ -383,8 +540,47 @@ export function App() {
         if (!silent) setPlanningSyncing(false);
       }
     },
-    [azureConfig, shiftRules, mappingConfig, equityEnabled, planningCloudAdminEmail, pushToast]
+    [
+      selectedDispositif,
+      selectedPlanningYear,
+      azureConfig,
+      shiftRules,
+      mappingConfig,
+      equityEnabled,
+      planningCloudAdminEmail,
+      pushToast
+    ]
   );
+
+  const handleSyncAllPlanningSources = useCallback(async () => {
+    const targets = planningSources.filter(
+      (s) => Boolean(s.directSyncUrl?.trim()) || Boolean(msalAccountName && azureConfig.clientId.trim())
+    );
+    if (targets.length === 0) {
+      pushToast('Aucune source prête', 'Ajoutez une URL directe Power Automate ou connectez Microsoft 365.', 'info');
+      return;
+    }
+    setPlanningSyncing(true);
+    let ok = 0;
+    let err = 0;
+    try {
+      for (const src of targets) {
+        try {
+          await handleSyncPlanningSource(src, { silent: true });
+          ok += 1;
+        } catch {
+          err += 1;
+        }
+      }
+      pushToast(
+        'Synchronisation groupée',
+        err > 0 ? `${ok} planning(s) synchronisé(s), ${err} en erreur.` : `${ok} planning(s) synchronisé(s).`,
+        err > 0 ? 'info' : 'success'
+      );
+    } finally {
+      setPlanningSyncing(false);
+    }
+  }, [planningSources, msalAccountName, azureConfig.clientId, handleSyncPlanningSource, pushToast]);
 
   // Retour redirection MSAL + session existante
   useEffect(() => {
@@ -801,6 +997,11 @@ export function App() {
             <PlanningWorkspace
               dataset={planningDataset}
               activeSource={activePlanningSource}
+              sources={planningSources}
+              selectedDispositif={selectedDispositif}
+              selectedYear={selectedPlanningYear}
+              cloudCatalog={planningCloudCatalog}
+              cachedKeys={cachedPlanningKeys}
               selectedProId={selectedProId}
               pinnedProId={pinnedProId}
               selectedDate={planningSelectedDate}
@@ -809,18 +1010,32 @@ export function App() {
               isAdmin={hasAnyAdmin}
               overtimeOffers={offers}
               overtimeRequests={requests}
+              onSelectSlot={handleSelectPlanningSlot}
+              onOpenSharePoint={() => {
+                setSettingsSubTab('sharepoint');
+                setActiveView('settings');
+              }}
               onSelectPro={(id) => setSelectedProId(id)}
               onTogglePinPro={(id) => {
                 const next = pinnedProId === id ? null : id;
-                setPinnedProId(next);
-                savePinnedProId(next);
+                savePinnedProForDispositif(selectedDispositif, next);
+                setPinnedByDispositif((prev) => ({ ...prev, [selectedDispositif]: next }));
                 if (next) {
                   setSelectedProId(next);
                   pushToast('Favori mis à jour', 'Épinglé comme « Mon planning ».', 'success');
                 }
               }}
               onChangeDate={setPlanningSelectedDate}
-              onQuickSync={() => activePlanningSource && handleSyncPlanningSource(activePlanningSource)}
+              onQuickSync={() => {
+                const match = planningSources.find(
+                  (s) => s.dispositif === selectedDispositif && s.year === selectedPlanningYear
+                );
+                if (match) void handleSyncPlanningSource(match);
+                else {
+                  setSettingsSubTab('sharepoint');
+                  setActiveView('settings');
+                }
+              }}
               onGoToOffers={() => setActiveView('offers')}
               onDraftOfferFromAbsence={(draft) => {
                 setOfferDraftPrefill(draft);
@@ -831,6 +1046,15 @@ export function App() {
 
           {activeView === 'admin_stats' && hasAnyAdmin && (
             <div className="planning-scope">
+              <PlanningSwitcher
+                selectedDispositif={selectedDispositif}
+                selectedYear={selectedPlanningYear}
+                sources={planningSources}
+                cloudCatalog={planningCloudCatalog}
+                cachedKeys={cachedPlanningKeys}
+                onChangeSelection={handleSelectPlanningSlot}
+                compact
+              />
               <AdminStatsView
                 dataset={planningDataset}
                 overtimeRequests={requests}
@@ -1004,6 +1228,9 @@ export function App() {
                   <SharePointSheet
                     sources={planningSources}
                     activeSourceId={activePlanningSourceId}
+                    selectedDispositif={selectedDispositif}
+                    selectedYear={selectedPlanningYear}
+                    cloudCatalog={planningCloudCatalog}
                     dataset={planningDataset}
                     azureConfig={azureConfig}
                     msalAccountName={msalAccountName}
@@ -1039,11 +1266,23 @@ export function App() {
                       setPlanningCloudAdminEmail(null);
                     }}
                     onCloudPublish={async () => {
-                      if (!planningCloudAdminEmail) return;
+                      if (!planningCloudAdminEmail || planningDataset.professionals.length === 0) return;
                       setPlanningSyncing(true);
                       try {
-                        const res = await publishDatasetToCloud(planningDataset, planningCloudAdminEmail);
-                        pushToast('Planning publié Cloud', `${res.proCount} pros (${res.monthCount} mois).`, 'success');
+                        const res = await publishDatasetToCloud(
+                          {
+                            ...planningDataset,
+                            dispositif: selectedDispositif,
+                            year: selectedPlanningYear,
+                            planningKey: selectedPlanningKey,
+                          },
+                          planningCloudAdminEmail
+                        );
+                        pushToast(
+                          'Planning publié Cloud',
+                          `${getDispositifOption(selectedDispositif).shortLabel} ${selectedPlanningYear} : ${res.proCount} pros (${res.monthCount} mois).`,
+                          'success'
+                        );
                       } catch (err) {
                         pushToast('Erreur publication Cloud', err instanceof Error ? err.message : 'Erreur', 'error');
                       } finally {
@@ -1052,17 +1291,38 @@ export function App() {
                     }}
                     onOpenAdmin={() => setActiveView('admin_stats')}
                     onAddSource={(input) => {
-                      const created: SharePointSource = { ...input, id: `sp-${input.year}-${Date.now()}` };
-                      const next = [...planningSources, created].sort((a, b) => b.year - a.year);
+                      const created: SharePointSource = {
+                        ...input,
+                        id: `sp-${buildPlanningKey(input.dispositif, input.year)}-${Date.now()}`,
+                      };
+                      const next = [...planningSources, created].sort(
+                        (a, b) => a.dispositif.localeCompare(b.dispositif) || a.year - b.year
+                      );
                       setPlanningSources(next);
                       saveSources(next);
                       setActivePlanningSourceId(created.id);
                       saveActiveSourceId(created.id);
+                      handleSelectPlanningSlot(created.dispositif, created.year);
                       pushToast('Source ajoutée', `${created.label} (${created.year})`, 'success');
                     }}
+                    onUpdateSource={(sourceId, patch) => {
+                      const next = planningSources.map((s) =>
+                        s.id === sourceId ? { ...s, ...patch } : s
+                      );
+                      setPlanningSources(next);
+                      saveSources(next);
+                      pushToast('Source mise à jour', 'Lien SharePoint sauvegardé.', 'success');
+                    }}
                     onSelectSource={(id) => {
-                      setActivePlanningSourceId(id);
-                      saveActiveSourceId(id);
+                      const src = planningSources.find((s) => s.id === id);
+                      if (!src) return;
+                      setActivePlanningSourceId(src.id);
+                      saveActiveSourceId(src.id);
+                      handleSelectPlanningSlot(src.dispositif, src.year);
+                    }}
+                    onSelectSlot={(disp, yr) => {
+                      handleSelectPlanningSlot(disp, yr);
+                      setActiveView('planning');
                     }}
                     onDeleteSource={(id) => {
                       const next = planningSources.filter((s) => s.id !== id);
@@ -1078,6 +1338,16 @@ export function App() {
                       saveSources(next);
                       pushToast('Lien direct mis à jour', 'Sauvegardé en local.', 'success');
                     }}
+                    onDeleteCloudPlanning={async (planningKey) => {
+                      try {
+                        await deleteCloudPlanning(planningKey);
+                        clearCachedDatasetForKey(planningKey);
+                        setCachedPlanningKeys(listCachedPlanningKeys());
+                        pushToast('Planning supprimé', 'Retiré du Cloud.', 'info');
+                      } catch (err) {
+                        pushToast('Suppression impossible', err instanceof Error ? err.message : 'Erreur', 'error');
+                      }
+                    }}
                     onSaveAzureConfig={(cfg) => {
                       setAzureConfig(cfg);
                       saveAzureConfig(cfg);
@@ -1092,24 +1362,50 @@ export function App() {
                       await signOutMicrosoft365(azureConfig);
                       setMsalAccountName(null);
                     }}
-                    onSyncSource={(src) => handleSyncPlanningSource(src)}
-                    onImportExcelFile={async (file) => {
+                    onSyncSource={(src) => handleSyncPlanningSource(src, { activateSlot: true })}
+                    onSyncAllSources={handleSyncAllPlanningSources}
+                    onImportExcelFile={async (file, target) => {
                       setPlanningSyncing(true);
                       try {
                         const buf = await file.arrayBuffer();
+                        const ym = file.name.match(/\b(20\d{2})\b/);
+                        const targetYear = target?.year ?? (ym ? Number(ym[1]) : selectedPlanningYear);
+                        const targetDisp =
+                          target?.dispositif ?? inferDispositifFromText(file.name) ?? selectedDispositif;
+                        const targetKey = buildPlanningKey(targetDisp, targetYear);
                         const parsed = parseWorkbookArrayBuffer(buf, {
-                          sourceId: `excel-${Date.now()}`,
+                          sourceId: `excel-${targetKey}-${Date.now()}`,
                           title: file.name,
                           origin: 'excel',
-                          year: activePlanningSource?.year ?? 2027,
+                          year: targetYear,
+                          dispositif: targetDisp,
+                          planningKey: targetKey,
                           rules: shiftRules,
                           mapping: mappingConfig,
                           equityEnabled
                         });
+                        setSelectedDispositif(targetDisp);
+                        setSelectedPlanningYear(targetYear);
+                        saveActivePlanningKey(targetKey);
                         setPlanningDataset(parsed);
-                        saveCachedDataset(parsed);
+                        saveCachedDatasetForKey(targetKey, parsed);
+                        setCachedPlanningKeys(listCachedPlanningKeys());
+                        if (targetYear !== selectedPlanningYear) {
+                          setPlanningSelectedDate((prev) => shiftDateToYear(prev, targetYear));
+                        }
+                        if (planningCloudAdminEmail) {
+                          try {
+                            await publishDatasetToCloud(parsed, planningCloudAdminEmail);
+                          } catch {
+                            // non bloquant
+                          }
+                        }
                         setActiveView('planning');
-                        pushToast('Excel importé', `${parsed.professionals.length} pros chargés.`, 'success');
+                        pushToast(
+                          'Excel importé',
+                          `${getDispositifOption(targetDisp).shortLabel} ${targetYear} : ${parsed.professionals.length} pros.`,
+                          'success'
+                        );
                       } catch (err) {
                         pushToast('Import impossible', err instanceof Error ? err.message : 'Erreur Excel.', 'error');
                       } finally {
@@ -1121,7 +1417,7 @@ export function App() {
                       const url = URL.createObjectURL(blob);
                       const a = document.createElement('a');
                       a.href = url;
-                      a.download = `Modele_Planning_MAS_${planningDataset.year}.xlsx`;
+                      a.download = `Modele_${buildPlanningKey(selectedDispositif, selectedPlanningYear)}.xlsx`;
                       document.body.appendChild(a);
                       a.click();
                       a.remove();
@@ -1129,7 +1425,16 @@ export function App() {
                     }}
                     onResetDemo={() => {
                       clearCachedDataset();
-                      setPlanningDataset(generateDemoPlanning(2027, shiftRules));
+                      clearCachedDatasetForKey('as_jour_2027');
+                      setCachedPlanningKeys(listCachedPlanningKeys());
+                      setSelectedDispositif('AS_JOUR');
+                      setSelectedPlanningYear(2027);
+                      saveActivePlanningKey('as_jour_2027');
+                      setPlanningDataset({
+                        ...generateDemoPlanning(2027, shiftRules),
+                        dispositif: 'AS_JOUR',
+                        planningKey: 'as_jour_2027',
+                      });
                     }}
                     onUpdateShiftRules={(r) => {
                       setShiftRules(r);
