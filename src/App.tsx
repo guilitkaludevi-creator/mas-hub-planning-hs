@@ -22,6 +22,7 @@ import {
   buildPlanningKey,
   getCurrentYearPair,
   getDispositifOption,
+  getEffectiveShiftRulesForPlanning,
   inferDispositifFromText,
 } from './planning/data/defaultConfig';
 import { generateDemoPlanning } from './planning/data/demoPlanning';
@@ -464,7 +465,12 @@ export function App() {
           dispositif: selectedDispositif,
           planningKey: slotKey,
         };
-        const withEquity = applySixWeekEquity(normalized, shiftRules, equityEnabled);
+        const effectiveRules = getEffectiveShiftRulesForPlanning(
+          shiftRules,
+          selectedDispositif,
+          selectedPlanningYear
+        );
+        const withEquity = applySixWeekEquity(normalized, effectiveRules, equityEnabled);
         setPlanningDataset(withEquity);
         saveCachedDatasetForKey(slotKey, withEquity);
         setCachedPlanningKeys(listCachedPlanningKeys());
@@ -1398,7 +1404,12 @@ export function App() {
                     onToggleEquity={(en) => {
                       setEquityEnabled(en);
                       saveEquityEnabled(en);
-                      setPlanningDataset((prev) => applySixWeekEquity(prev, shiftRules, en));
+                      const effectiveRules = getEffectiveShiftRulesForPlanning(
+                        shiftRules,
+                        selectedDispositif,
+                        selectedPlanningYear
+                      );
+                      setPlanningDataset((prev) => applySixWeekEquity(prev, effectiveRules, en));
                     }}
                     dismissedRolloverYear={dismissedRolloverYear}
                     onDismissRolloverYear={(yr) => {
