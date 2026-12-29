@@ -2,7 +2,7 @@ import { useMemo, useState } from 'react';
 import { BarChart3, Clock, Download, ShieldCheck, Users } from 'lucide-react';
 import type { OvertimeRequest } from '../../types/overtime';
 import type { PlanningDataset, UnitId } from '../types/planning';
-import { MOTIF_LABELS } from '../data/defaultConfig';
+import { MOTIF_LABELS, UNIT_LABELS, UNIT_SHORT_ORDER } from '../data/defaultConfig';
 import { buildAdminStatsCsv, computeAdminStats } from '../services/adminStats';
 import { MONTHS_FR, MONTHS_SHORT_FR, formatHoursFR } from '../utils/dateUtils';
 import { UnitBadge, VacataireBadge } from './NetVieBadges';
@@ -51,6 +51,23 @@ export function AdminStatsView({
     if (hsYearMode !== 'AUTO') return hsYearMode;
     return availableHsYears.includes(dataset.year) ? dataset.year : 'ALL';
   }, [hsYearMode, availableHsYears, dataset.year]);
+
+  const availableUnits = useMemo(() => {
+    const set = new Set<string>();
+    for (const p of dataset.professionals) {
+      if (!p.isVacataire && p.defaultUnit && p.defaultUnit !== 'VAC') {
+        set.add(p.defaultUnit);
+      }
+      for (const e of Object.values(p.entries)) {
+        if (e.unit && e.unit !== 'VAC') set.add(e.unit);
+      }
+    }
+    const order = (u: string) => {
+      const idx = UNIT_SHORT_ORDER.indexOf(u);
+      return idx >= 0 ? idx : 99;
+    };
+    return Array.from(set).sort((a, b) => order(a) - order(b) || a.localeCompare(b));
+  }, [dataset.professionals]);
 
   const stats = useMemo(
     () =>
@@ -118,7 +135,7 @@ export function AdminStatsView({
               <span className="admin-badge">MAJ auto</span>
             </div>
             <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--ink-secondary)', marginTop: 2 }}>
-              {periodLabel} · {unitFilter === 'ALL' ? 'Toutes les unités' : `Unité ${unitFilter.replace('U', '')}`}
+              {periodLabel} · {unitFilter === 'ALL' ? 'Toutes les unités' : UNIT_LABELS[unitFilter] ?? unitFilter}
             </div>
           </div>
           <button type="button" className="btn btn-sm btn-glass pressable" onClick={handleExportCsv}>
@@ -151,10 +168,12 @@ export function AdminStatsView({
               value={unitFilter}
               onChange={(e) => setUnitFilter(e.target.value as UnitId | 'ALL')}
             >
-              <option value="ALL">Toutes (U1 / U2 / U3)</option>
-              <option value="U1">Unité 1 (U1)</option>
-              <option value="U2">Unité 2 (U2)</option>
-              <option value="U3">Unité 3 (U3)</option>
+              <option value="ALL">Toutes les unités</option>
+              {availableUnits.map((u) => (
+                <option key={u} value={u}>
+                  {UNIT_LABELS[u] ?? u}
+                </option>
+              ))}
             </select>
           </label>
         </div>

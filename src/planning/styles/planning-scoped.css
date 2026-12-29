@@ -2232,7 +2232,34 @@
   border: 1px solid rgba(14, 165, 233, 0.34);
 }
 
+.planning-scope .unit-badge.mdra {
+  background: rgba(139, 92, 246, 0.16);
+  color: #6d28d9;
+}
+
+.planning-scope .unit-badge.mas {
+  background: rgba(14, 165, 233, 0.16);
+  color: #0369a1;
+}
+
+.planning-scope .unit-badge.volant {
+  background: rgba(20, 184, 166, 0.16);
+  color: #0f766e;
+}
+
 @media (prefers-color-scheme: dark) {
+  .planning-scope .unit-badge.mdra {
+    background: rgba(139, 92, 246, 0.28);
+    color: #ddd6fe;
+  }
+  .planning-scope .unit-badge.mas {
+    background: rgba(14, 165, 233, 0.28);
+    color: #bae6fd;
+  }
+  .planning-scope .unit-badge.volant {
+    background: rgba(20, 184, 166, 0.28);
+    color: #99f6e4;
+  }
   .planning-scope .rollover-banner {
     background: linear-gradient(135deg, rgba(14, 165, 233, 0.2), rgba(245, 158, 11, 0.16));
     border-color: rgba(56, 189, 248, 0.38);

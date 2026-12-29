@@ -17,8 +17,13 @@ import {
   computeSixWeekEquityStats,
   getCycleWeekNumber,
 } from '../equityEngine';
+import * as XLSX from 'xlsx';
 import { buildAdminStatsCsv, computeAdminStats } from '../adminStats';
-import { buildPlanningKey, getCurrentYearPair, inferDispositifFromText } from '../../data/defaultConfig';
+import {
+  buildPlanningKey,
+  getCurrentYearPair,
+  inferDispositifFromText,
+} from '../../data/defaultConfig';
 import { generateDemoPlanning } from '../../data/demoPlanning';
 import { toDateKey } from '../../utils/dateUtils';
 import type { PlanningDataset } from '../../types/planning';
@@ -592,5 +597,39 @@ describe('Multi-dispositifs (6 dispositifs × 2 années) & horaires nuit', () =>
     );
     expect(resolveEffectiveDirectSyncUrl({ url: doc2Url }, gw)).toBe(builtGuid);
     expect(resolveEffectiveDirectSyncUrl({ url: doc2Url }, '')).toBeNull();
+  });
+
+  it('gère les formats réels 2026 & 2027 (AS Nuit, IDE Jour, IDE Nuit glissant, MDRA coupé)', () => {
+    expect(parseShiftCell('T1', '2027-01-04', 'NUIT', undefined, null, { allowNightWords: true })).toMatchObject({ unit: 'U1', startTime: '21:00', endTime: '07:00', netHours: 10 });
+    expect(parseShiftCell('TM', '2027-01-04', 'NUIT', undefined, null, { allowNightWords: true })).toMatchObject({ unit: 'MDRA', startTime: '21:00' });
+    expect(parseShiftCell('TV', '2027-01-04', 'NUIT', undefined, null, { allowNightWords: true })).toMatchObject({ unit: 'VOLANT' });
+    expect(parseShiftCell('ABS MT', '2026-01-04', 'NUIT', undefined, null, { allowNightWords: true })).toMatchObject({ isGreyedOut: true, motifCode: 'MT' });
+    expect(parseShiftCell('7hH18H', '2026-01-04', 'IDE')).toMatchObject({ startTime: '07:00', endTime: '18:00' });
+    expect(parseShiftCell('9h-13h15 13h45-17h30', '2026-04-06', 'MDRA')).toMatchObject({ startTime: '09:00', endTime: '17:30', pauseStart: '13:15', pauseEnd: '13:45', pauseMinutes: 30, netHours: 8 });
+    expect(parseShiftCell('8h30h-21h30', '2026-04-06', 'MDRA')).toMatchObject({ startTime: '08:30', endTime: '21:30', pauseMinutes: 60, netHours: 12 });
+    expect(parseShiftCell('7h-17h30 CS', '2026-04-06', 'MDRA')).toMatchObject({ isGreyedOut: true, motifCode: 'CS', netHours: 0 });
+    expect(parseShiftCell('U3 M3/ sup', '2026-05-04', 'U1')).toMatchObject({ unit: 'U3', motifCode: 'HS', isGreyedOut: false });
+
+    const wb = XLSX.utils.book_new();
+    const days = [...Array.from({ length: 27 }, (_, i) => i + 5), '1er'];
+    const rollingJan = XLSX.utils.aoa_to_sheet([
+      ['IDE NUIT Janv'],
+      [],
+      ['Nom', ...days],
+      ['IDE1 Infirmiere Test', ...days.map((d) => (d === '1er' ? 'MAS' : 'T'))],
+      ['Effectif', ...days.map(() => 1)],
+    ]);
+    XLSX.utils.book_append_sheet(wb, rollingJan, 'Janv');
+    const buf = XLSX.write(wb, { type: 'array', bookType: 'xlsx' }) as ArrayBuffer;
+    const ds = parseWorkbookArrayBuffer(buf, {
+      sourceId: 'ide-nuit-2026',
+      title: 'PLANNING IDE NUIT 2026',
+      origin: 'excel',
+      year: 2026,
+      dispositif: 'IDE_NUIT',
+    });
+    expect(ds.professionals.length).toBe(1);
+    expect(ds.professionals[0].fullName).toBe('Infirmiere Test');
+    expect(ds.professionals[0].entries['2026-02-01']?.unit).toBe('MAS');
   });
 });
